@@ -1,0 +1,165 @@
+name: Build KernelSU-Next LKM (PYF110 6.12.69)
+
+# 目标设备：一加 Ace 7 / PYF110 / ColorOS 17.0.0.154
+# 内核：6.12.69-android16-6-g242e1a07f878-ab15865446-4k
+# 产物：kernelsu.ko（vermagic 与设备一致；__versions 段存在但为空，加载时只警告不拒绝）
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_commit:
+        description: "kernel/common 提交号（取自 uname -r 的 g<hash>）"
+        required: true
+        default: "242e1a07f8782987c579929a20a74c0b26e88608"
+      ksu_tag:
+        description: "KernelSU-Next 标签，必须与管理器 APK 版本一致"
+        required: true
+        default: "v3.4.2"
+      localversion:
+        description: "CONFIG_LOCALVERSION（要拼出设备完整版本串）"
+        required: true
+        default: "-android16-6-g242e1a07f878-ab15865446-4k"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-ksu-lkm-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      ARCH: arm64
+      LLVM: "1"
+    steps:
+      - name: 清理磁盘
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          df -h /
+
+      - name: 安装构建依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison flex libssl-dev libelf-dev device-tree-compiler \
+            python3 git curl zip unzip xz-utils cpio rsync
+
+      - name: 下载 AOSP clang r536225
+        run: |
+          mkdir -p "$HOME/tc" && cd "$HOME/tc"
+          BASE="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads"
+          curl -fL --retry 3 -o clang.tar.gz "$BASE/main/clang-r536225.tar.gz" \
+            || curl -fL --retry 3 -o clang.tar.gz "$BASE/android16-release/clang-r536225.tar.gz"
+          mkdir -p clang && tar -xzf clang.tar.gz -C clang
+          ./clang/bin/clang --version
+          echo "$HOME/tc/clang/bin" >> "$GITHUB_PATH"
+
+      - name: 拉取内核源码（指定提交号，浅克隆）
+        run: |
+          mkdir -p kernel && cd kernel
+          git init -q .
+          git remote add origin https://android.googlesource.com/kernel/common
+          git fetch --depth=1 origin "${{ inputs.kernel_commit }}"
+          git checkout -q FETCH_HEAD
+          echo "HEAD: $(git rev-parse HEAD)"
+          head -5 Makefile
+
+      - name: 集成 KernelSU-Next
+        run: |
+          cd kernel
+          curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/${{ inputs.ksu_tag }}/kernel/setup.sh" \
+            | bash -s "${{ inputs.ksu_tag }}"
+          test -e drivers/kernelsu/Kbuild
+          cd KernelSU-Next
+          git fetch --unshallow 2>/dev/null || true
+          echo "KSU commits: $(git rev-list --count HEAD)"
+          git describe --tags --abbrev=0
+
+      - name: 配置内核
+        run: |
+          cd kernel
+          test -f arch/arm64/configs/gki_defconfig || { echo "找不到 gki_defconfig"; exit 1; }
+          make O=out ARCH=arm64 LLVM=1 gki_defconfig
+          ./scripts/config --file out/.config \
+            -e KPROBES -e KALLSYMS_ALL -e EXT4_FS \
+            -m KSU \
+            --set-str LOCALVERSION "${{ inputs.localversion }}" \
+            -d LOCALVERSION_AUTO \
+            -e DEBUG_INFO_NONE -d DEBUG_INFO -d DEBUG_INFO_DWARF5 -d DEBUG_INFO_BTF \
+            -d DEBUG_INFO_BTF_MODULES \
+            -e LTO_NONE -d LTO_CLANG -d LTO_CLANG_THIN -d LTO_CLANG_FULL \
+            -d MODULE_SIG -d MODULE_SIG_ALL -d MODULE_SIG_FORCE
+          make O=out ARCH=arm64 LLVM=1 olddefconfig
+          echo "--- 关键配置 ---"
+          grep -E "^CONFIG_(KSU|LOCALVERSION|KPROBES|KALLSYMS_ALL|EXT4_FS|CFI_CLANG|MODVERSIONS|ARM64_4K_PAGES|LTO_NONE|MODULE_SIG)=" out/.config
+          echo "--- 目标版本串 ---"
+          cat out/include/config/kernel.release 2>/dev/null || true
+
+      - name: 准备内核构建环境
+        run: |
+          cd kernel
+          make O=out ARCH=arm64 LLVM=1 -j"$(nproc)" modules_prepare
+
+      - name: 编译 kernelsu.ko
+        run: |
+          cd kernel
+          make O=out ARCH=arm64 LLVM=1 -j"$(nproc)" \
+            M="$PWD/KernelSU-Next/kernel" \
+            KBUILD_MODPOST_WARN=1 \
+            modules
+          ls -l KernelSU-Next/kernel/kernelsu.ko
+
+      - name: 校验并把 __versions 清空（不能删除）
+        run: |
+          cd kernel
+          KO="KernelSU-Next/kernel/kernelsu.ko"
+          llvm-readelf -p .modinfo "$KO" | tee modinfo.txt
+          grep -q "name=kernelsu" modinfo.txt
+          grep -q "vermagic=6.12.69" modinfo.txt || { echo "vermagic 不是 6.12.69，停止"; exit 1; }
+          # 关键：__versions 段必须“存在但为空”。
+          # 内核 check_version() 在 versindex==0（段不存在）时会走
+          # try_to_force_load()，而设备内核没开 MODULE_FORCE_LOAD，直接加载失败；
+          # 段存在但条目数为 0 时只打印 no symbol version 警告后放行。
+          : > empty.bin
+          for sec in __versions __version_ext_crcs __version_ext_names; do
+            if llvm-readelf -S "$KO" | grep -qw "$sec"; then
+              llvm-objcopy --update-section="$sec=empty.bin" "$KO"
+              echo "已清空 $sec"
+            else
+              llvm-objcopy --add-section="$sec=empty.bin" "$KO"
+              echo "已补空段 $sec"
+            fi
+          done
+          echo "--- 处理后的段 ---"
+          llvm-readelf -S "$KO" | grep -E "__versions|__version_ext" || true
+          sha256sum "$KO" | tee kernelsu.ko.sha256
+          du -h "$KO"
+
+      - name: 写入运行摘要
+        run: |
+          cd kernel
+          {
+            echo "## KernelSU-Next LKM 构建结果"
+            echo ""
+            echo "- 内核提交：\`${{ inputs.kernel_commit }}\`"
+            echo "- KSU 标签：\`${{ inputs.ksu_tag }}\`"
+            echo "- 文件大小：$(du -h KernelSU-Next/kernel/kernelsu.ko | cut -f1)"
+            echo "- SHA256：\`$(cut -d' ' -f1 kernelsu.ko.sha256)\`"
+            echo ""
+            echo '```'
+            grep -E "vermagic|name=" modinfo.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernelsu-ko-6.12.69-pyf110
+          if-no-files-found: error
+          path: |
+            kernel/KernelSU-Next/kernel/kernelsu.ko
+            kernel/modinfo.txt
+            kernel/kernelsu.ko.sha256
