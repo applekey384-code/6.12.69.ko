@@ -103,6 +103,22 @@ jobs:
           cd kernel
           make O=out ARCH=arm64 LLVM=1 -j"$(nproc)" modules_prepare
 
+      - name: 生成 SELinux 头文件（flask.h / av_permissions.h）
+        run: |
+          cd kernel
+          # 这两个头文件是构建期生成的，只有编译 security/selinux/ 时才会产出。
+          # KSU 的 file_wrapper.c 会 include objsec.h -> flask.h，缺了就报
+          # fatal error: 'flask.h' file not found
+          make O=out ARCH=arm64 LLVM=1 -j"$(nproc)" security/selinux/ || true
+          if [ ! -f out/security/selinux/flask.h ]; then
+            echo "目录编译没产出头文件，改用 genheaders 直接生成"
+            make O=out ARCH=arm64 LLVM=1 -j"$(nproc)" scripts
+            mkdir -p out/security/selinux
+            ./out/scripts/selinux/genheaders/genheaders \
+              out/security/selinux/flask.h out/security/selinux/av_permissions.h
+          fi
+          ls -l out/security/selinux/flask.h out/security/selinux/av_permissions.h
+
       - name: 编译 kernelsu.ko
         run: |
           cd kernel
